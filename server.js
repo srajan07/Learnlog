@@ -15,12 +15,26 @@ const communityRoutes = require("./routes/communityRoutes");
 
 const app = express();
 
-const allowedOrigin =
-  process.env.FRONTEND_URL || "http://localhost:5173";
+// Comma-separate multiple origins in FRONTEND_URL if needed
+// e.g. FRONTEND_URL="https://learnlog-frontend.vercel.app,http://localhost:5173"
+const allowedOrigins = (
+  process.env.FRONTEND_URL || "http://localhost:5173"
+)
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, "")); // strip trailing slash
 
 app.use(
   cors({
-    origin: allowedOrigin,
+    origin: (origin, callback) => {
+      // allow non-browser requests (curl, health checks, server-to-server)
+      if (!origin) return callback(null, true);
+
+      const normalizedOrigin = origin.replace(/\/$/, "");
+      if (allowedOrigins.includes(normalizedOrigin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Not allowed by CORS: ${origin}`));
+    },
     credentials: true,
   })
 );

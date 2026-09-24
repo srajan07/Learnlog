@@ -16,10 +16,16 @@ const {
 const Session = require("../models/Session");
 const ms = require("ms");
 
+const isProduction = process.env.NODE_ENV === "production";
+
 const cookieOptions = {
   httpOnly: true,
-  secure: process.env.NODE_ENV === "production",
-  sameSite: "strict",
+  // Cross-site cookies (Vercel <-> Render, different domains) require
+  // SameSite=None, and browsers require Secure whenever SameSite=None.
+  // Locally, frontend/backend are same-site (both localhost), so "strict"
+  // still works and is safer for dev.
+  secure: isProduction,
+  sameSite: isProduction ? "none" : "strict",
   maxAge: ms(process.env.REFRESH_TOKEN_EXPIRE),
 };
 

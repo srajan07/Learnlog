@@ -6,6 +6,11 @@ async function sendOtpEmail(email,otp){
         subject:"Reset password otp",
         text:`Your otp is ${otp} .It is valid for 5mintues`
     }
-  await  transporter.sendMail(mailOptions);
+  try {
+    await transporter.sendMail(mailOptions);
+  } catch (error) {
+    console.error("sendOtpEmail failed:", error.message);
+    throw error;
+  }
 }
 module.exports=sendOtpEmail;
