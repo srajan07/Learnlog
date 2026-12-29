@@ -15,21 +15,18 @@ const {
   updateComment,
   deleteComment
 } = require("../controllers/communityController");
-const optionalAuthMiddleware = require("../middleware/optionalAuthMiddleware");
+const { postLimit, commentLimit } = require("../middleware/rateLimit");
 
-router.get("/posts",   optionalAuthMiddleware,getAllPosts);
+router.get("/posts", authMiddleware, getAllPosts);
 
 router.get("/posts/me", authMiddleware, getMyPosts);
 
-router.get(
-  "/posts/:id",
-  optionalAuthMiddleware,
-  getPostById
-);
+router.get("/posts/:id", authMiddleware, getPostById);
 
 router.post(
   "/posts",
   authMiddleware,
+  postLimit,
   upload.single("image"),
   createPost
 );
@@ -51,12 +48,10 @@ router.post("/posts/:id/reaction",authMiddleware,toggleReaction);
 router.post(
   "/posts/:id/comments",
   authMiddleware,
+  commentLimit,
   createComment
 );
-router.get(
-  "/posts/:id/comments",
-  getComments
-);
+router.get("/posts/:id/comments", authMiddleware, getComments);
 router.patch(
   "/comments/:commentId",
   authMiddleware,

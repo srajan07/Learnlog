@@ -33,6 +33,10 @@ const journeyPostSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    imagePublicId: {
+      type: String,
+      default: "",
+    },
     tags: [
       {
         type: String,

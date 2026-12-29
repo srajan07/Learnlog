@@ -13,12 +13,13 @@ const {
 } = require("../controllers/authController");
 
 const verifyJWT = require("../middleware/authMiddleware");
+const { loginLimits, forgotPasswordLimits, registerLimits } = require("../middleware/rateLimit");
 
 // Public Routes
-router.post("/register", registerUser);
-router.post("/login", loginUser);
+router.post("/register", registerLimits, registerUser);
+router.post("/login", loginLimits, loginUser);
 router.post("/refresh-token", refreshAccessToken);
-router.post("/forgot-password", forgotPassword);
+router.post("/forgot-password", forgotPasswordLimits, forgotPassword);
 router.post("/reset-password", resetPassword);
 router.get("/me", verifyJWT, getProfile);
 // Protected Route

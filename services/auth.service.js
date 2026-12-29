@@ -21,7 +21,8 @@ function generateRefreshToken(user){
     return jwt.sign({
         id:user._id,
     },process.env.REFRESH_TOKEN_SECRET,{
-        expiresIn:process.env.REFRESH_TOKEN_EXPIRE
+        expiresIn:process.env.REFRESH_TOKEN_EXPIRE,
+        jwtid:crypto.randomUUID()
     })
 }
 

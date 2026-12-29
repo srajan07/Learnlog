@@ -125,6 +125,13 @@ const userSchema = new mongoose.Schema(
       select: false,
     },
 
+    // wrong guesses against the current OTP
+    resetPasswordOtpAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+
     resetPasswordOtpExpires: {
       type: Date,
       select: false,
@@ -142,6 +149,7 @@ userSchema.methods.toJSON = function () {
   delete user.password;
   delete user.resetPasswordOtp;
   delete user.resetPasswordOtpExpires;
+  delete user.resetPasswordOtpAttempts;
 
   return user;
 };

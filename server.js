@@ -7,6 +7,7 @@ const path = require("path");
 
 const { connectDB } = require("./config/db");
 const errorMiddleware = require("./middleware/errorMiddleware");
+const AppError = require("./utils/AppError");
 
 const authRoutes = require("./routes/authroutes");
 const userRoutes = require("./routes/userRoutes");
@@ -14,6 +15,7 @@ const dashboardRoutes = require("./routes/dashboardRoutes");
 const communityRoutes = require("./routes/communityRoutes");
 
 const app = express();
+app.disable("x-powered-by");
 
 // Comma-separate multiple origins in FRONTEND_URL if needed
 // e.g. FRONTEND_URL="https://learnlog-frontend.vercel.app,http://localhost:5173"
@@ -33,19 +35,27 @@ app.use(
       if (allowedOrigins.includes(normalizedOrigin)) {
         return callback(null, true);
       }
-      return callback(new Error(`Not allowed by CORS: ${origin}`));
+      return callback(new AppError("Origin not allowed", 403));
     },
     credentials: true,
   })
 );
 
+const { hops } = require("./utils/trustProxy");
+if (hops) app.set("trust proxy", hops);
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 
+// Serve image files only, and stop browsers guessing a different type.
 app.use(
   "/uploads",
-  express.static(path.join(__dirname, "uploads"))
+  (req, res, next) =>
+    /\.(jpe?g|jfif|png|gif|webp|avif)$/i.test(req.path) ? next() : res.sendStatus(404),
+  express.static(path.join(__dirname, "uploads"), {
+    setHeaders: (res) => res.setHeader("X-Content-Type-Options", "nosniff"),
+  })
 );
 
 // API Routes

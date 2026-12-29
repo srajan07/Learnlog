@@ -1,4 +1,3 @@
-const path = require("path");
 const fs = require("fs/promises");
 
 const AppError = require("../utils/AppError");
@@ -8,60 +7,78 @@ const User=require("../models/User");
 const JourneyPost = require("../models/JourneyPost");
 const PostReaction=require("../models/PostReaction");
 const uploadToCloudinary = require("../utils/uploadToCloudinary");
+const { deleteLocalUpload } = require("../utils/localUpload");
 const cloudinary = require("../config/cloudinary");
 const Comment=require("../models/Comment");
-/**
- * Process uploaded file: attempts Cloudinary upload first;
- * falls back to serving local stored file if Cloudinary fails or credentials are invalid.
- */
-const processUploadedImage = async (file, req) => {
-  let imageUrl = "";
-  let imagePublicId = "";
+const {
+  LIMITS,
+  cleanText,
+  cleanTags,
+  cleanQueryText,
+  escapeRegex,
+  positiveInt,
+} = require("../utils/validate");
 
+// If a request fails, remove only the file that this request uploaded.
+const withUploadCleanup = (handler) => async (req, res) => {
   try {
-    const result = await uploadToCloudinary(file.path);
-    if (result && result.secure_url) {
-      imageUrl = result.secure_url;
-      imagePublicId = result.public_id || "";
-      // Successfully uploaded to Cloudinary, clean up local file
-      await fs.unlink(file.path).catch(() => {});
+    await handler(req, res);
+  } catch (error) {
+    if (!req.uploadSaved) {
+      if (req.file) await fs.unlink(req.file.path).catch(() => {});
+      if (req.newImagePublicId) {
+        await cloudinary.uploader
+          .destroy(req.newImagePublicId)
+          .catch((e) => console.error("Failed to delete unused upload:", e));
+      }
     }
-  } catch (err) {
-    console.warn(
-      "Cloudinary upload failed or missing credentials, falling back to local file upload:",
-      err.message
-    );
-    const host = req.get("host");
-    const protocol = req.protocol;
-    imageUrl = `${protocol}://${host}/uploads/${file.filename}`;
+    throw error;
   }
-
-  return { imageUrl, imagePublicId };
+};
+// Call only after the database no longer refers to the image. A failure is
+// logged and does not fail the request, because the change is already saved.
+const deleteImage = async (imageUrl, imagePublicId) => {
+  if (imagePublicId) {
+    await cloudinary.uploader
+      .destroy(imagePublicId)
+      .catch((error) => console.error("Failed to delete Cloudinary image:", error));
+  }
+  await deleteLocalUpload(imageUrl);
 };
 
-const createPost = asyncHandler(async (req, res) => {
-  const { title, content, tags } = req.body;
+/**
+ * Upload to Cloudinary. If that fails: in production the request fails (a
+ * server's local disk is temporary); in development the local file is used.
+ */
+const processUploadedImage = async (file, req) => {
+  try {
+    const result = await uploadToCloudinary(file.path);
+    if (!result?.secure_url) throw new Error("Cloudinary returned no image URL");
 
-  if (!title || !title.trim()) {
-    throw new AppError("Title is required", 400);
+    req.newImagePublicId = result.public_id || "";
+    // Successfully uploaded to Cloudinary, clean up local file
+    await fs.unlink(file.path).catch(() => {});
+    return { imageUrl: result.secure_url, imagePublicId: req.newImagePublicId };
+  } catch (err) {
+    console.error("Cloudinary upload failed:", err.message);
+
+    if (process.env.NODE_ENV === "production" || process.env.RENDER === "true") {
+      throw new AppError(
+        "Image upload failed. Please try again, or save without a new image.",
+        502
+      );
+    }
+
+    const imageUrl = `${req.protocol}://${req.get("host")}/uploads/${file.filename}`;
+    return { imageUrl, imagePublicId: "" };
   }
+};
 
-  if (!content || !content.trim()) {
-    throw new AppError("Content is required", 400);
-  }
-
-  let formattedTags = [];
-
-  if (Array.isArray(tags)) {
-    formattedTags = tags
-      .map((tag) => String(tag).trim())
-      .filter(Boolean);
-  } else if (typeof tags === "string" && tags.trim()) {
-    formattedTags = tags
-      .split(",")
-      .map((tag) => tag.trim())
-      .filter(Boolean);
-  }
+const createPost = asyncHandler(withUploadCleanup(async (req, res) => {
+  const body = req.body || {};
+  const title = cleanText(body.title, "Title", LIMITS.title, "Title is required");
+  const content = cleanText(body.content, "Content", LIMITS.content, "Content is required");
+  const formattedTags = cleanTags(body.tags);
 
   let imageUrl = "";
   let imagePublicId = "";
@@ -74,16 +91,17 @@ const createPost = asyncHandler(async (req, res) => {
 
   const post = await JourneyPost.create({
     user: req.user.id,
-    title: title.trim(),
-    content: content.trim(),
+    title,
+    content,
     image: imageUrl,
     imagePublicId,
     tags: formattedTags,
   });
+  req.uploadSaved = true;
 
   const populatedPost = await JourneyPost.findById(post._id).populate(
     "user",
-    "name fullName email"
+    "fullName"
   );
 
   return res
@@ -95,43 +113,27 @@ const createPost = asyncHandler(async (req, res) => {
         "Journey post created successfully"
       )
     );
-});
+}));
 
 const getAllPosts = asyncHandler(async (req, res) => {
-  const { tag, search } = req.query;
+  const tag = cleanQueryText(req.query.tag, "Tag");
+  const search = cleanQueryText(req.query.search, "Search");
 
 const filter = {};
 
-if (tag && tag.trim()) {
-  filter.tags = tag.trim();
+if (tag) {
+  filter.tags = tag;
 }
 
-if (search && search.trim()) {
-  const searchTerm = search.trim();
+if (search) {
+  const searchTerm = escapeRegex(search);
 
-  filter.$or = [
-    {
-      title: {
-        $regex: searchTerm,
-        $options: "i",
-      },
-    },
-    {
-      content: {
-        $regex: searchTerm,
-        $options: "i",
-      },
-    },
-    {
-      tags: {
-        $regex: searchTerm,
-        $options: "i",
-      },
-    },
-  ];
+  filter.$or = ["title", "content", "tags"].map((field) => ({
+    [field]: { $regex: searchTerm, $options: "i" },
+  }));
 }
-const page = Math.max(Number(req.query.page) || 1, 1);
-const limit = Math.min(Number(req.query.limit) || 10, 20);
+const page = positiveInt(req.query.page, 1);
+const limit = Math.min(positiveInt(req.query.limit, 10), 20);
 
 const skip = (page - 1) * limit;
 const totalPosts = await JourneyPost.countDocuments(filter);
@@ -194,7 +196,7 @@ const getMyPosts = asyncHandler(async (req, res) => {
     user: req.user.id,
   })
     .sort({ createdAt: -1 })
-    .populate("user", "name fullName email");
+    .populate("user", "fullName");
 
   return res
     .status(200)
@@ -210,7 +212,7 @@ const getMyPosts = asyncHandler(async (req, res) => {
 const getPostById = asyncHandler(async (req, res) => {
   const post = await JourneyPost.findById(req.params.id).populate(
     "user",
-    "name fullName email"
+    "fullName"
   );
 
   if (!post) {
@@ -248,6 +250,7 @@ const getPostById = asyncHandler(async (req, res) => {
 const getCleanId = (val) => {
   if (!val) return "";
   if (typeof val === "string") return val.trim();
+  if (typeof val.toHexString === "function") return val.toHexString();
   if (val._id) return getCleanId(val._id);
   if (val.id) return getCleanId(val.id);
   if (typeof val.toString === "function") {
@@ -257,7 +260,7 @@ const getCleanId = (val) => {
   return "";
 };
 
-const updatePost = asyncHandler(async (req, res) => {
+const updatePost = asyncHandler(withUploadCleanup(async (req, res) => {
   const post = await JourneyPost.findById(req.params.id);
 
   if (!post) {
@@ -268,13 +271,9 @@ const updatePost = asyncHandler(async (req, res) => {
   const postAuthorId = getCleanId(post.user);
   const isAdmin = req.user?.role === "admin";
 
-  if (
-    post.user &&
-    postAuthorId &&
-    currentUserId &&
-    postAuthorId !== currentUserId &&
-    !isAdmin
-  ) {
+  // A post with no owner can only be changed by an admin.
+  const isOwner = Boolean(postAuthorId) && postAuthorId === currentUserId;
+  if (!isOwner && !isAdmin) {
     throw new AppError(
       "You are not authorized to update this post",
       403
@@ -285,37 +284,20 @@ const updatePost = asyncHandler(async (req, res) => {
     post.user = currentUserId;
   }
 
-  const { title, content, tags, image, removeImage } = req.body;
+  const { title, content, tags, image, removeImage } = req.body || {};
+  const oldImage = post.image;
+  const oldImagePublicId = post.imagePublicId;
 
   if (title !== undefined) {
-    if (!title.trim()) {
-      throw new AppError("Title cannot be empty", 400);
-    }
-
-    post.title = title.trim();
+    post.title = cleanText(title, "Title", LIMITS.title, "Title cannot be empty");
   }
 
   if (content !== undefined) {
-    if (!content.trim()) {
-      throw new AppError("Content cannot be empty", 400);
-    }
-
-    post.content = content.trim();
+    post.content = cleanText(content, "Content", LIMITS.content, "Content cannot be empty");
   }
 
   if (tags !== undefined) {
-    if (Array.isArray(tags)) {
-      post.tags = tags
-        .map((tag) => String(tag).trim())
-        .filter(Boolean);
-    } else if (typeof tags === "string") {
-      post.tags = tags
-        .split(",")
-        .map((tag) => tag.trim())
-        .filter(Boolean);
-    } else {
-      post.tags = [];
-    }
+    post.tags = cleanTags(tags);
   }
 
   if (req.file) {
@@ -324,35 +306,24 @@ const updatePost = asyncHandler(async (req, res) => {
       req
     );
 
-    if (post.imagePublicId && cloudinary?.uploader) {
-      await cloudinary.uploader
-        .destroy(post.imagePublicId)
-        .catch((error) => {
-          console.error("Failed to delete old Cloudinary image:", error);
-        });
-    }
-
     post.image = imageUrl;
     post.imagePublicId = imagePublicId;
   } else if (removeImage === "true" || image === "") {
-    if (post.imagePublicId && cloudinary?.uploader) {
-      await cloudinary.uploader
-        .destroy(post.imagePublicId)
-        .catch((error) => {
-          console.error("Failed to delete Cloudinary image:", error);
-        });
-    }
     post.image = "";
     post.imagePublicId = "";
-  } else if (typeof image === "string" && image.trim()) {
-    post.image = image.trim();
   }
 
   await post.save();
+  req.uploadSaved = true;
+
+  // The new state is saved, so the old image can go.
+  if (oldImage !== post.image) {
+    await deleteImage(oldImage, oldImagePublicId);
+  }
 
   const updatedPost = await JourneyPost.findById(
     post._id
-  ).populate("user", "name fullName email");
+  ).populate("user", "fullName");
 
   return res
     .status(200)
@@ -363,7 +334,7 @@ const updatePost = asyncHandler(async (req, res) => {
         "Journey post updated successfully"
       )
     );
-});
+}));
 
 const deletePost = asyncHandler(async (req, res) => {
   const post = await JourneyPost.findById(req.params.id);
@@ -376,38 +347,30 @@ const deletePost = asyncHandler(async (req, res) => {
   const postAuthorId = getCleanId(post.user);
   const isAdmin = req.user?.role === "admin";
 
-  if (
-    post.user &&
-    postAuthorId &&
-    currentUserId &&
-    postAuthorId !== currentUserId &&
-    !isAdmin
-  ) {
+  // A post with no owner can only be changed by an admin.
+  const isOwner = Boolean(postAuthorId) && postAuthorId === currentUserId;
+  if (!isOwner && !isAdmin) {
     throw new AppError(
       "You are not authorized to delete this post",
       403
     );
   }
 
-  if (post.imagePublicId && cloudinary?.uploader) {
-    await cloudinary.uploader
-      .destroy(post.imagePublicId)
-      .catch((error) => {
-        console.error("Failed to delete Cloudinary image:", error);
-      });
-  }
+  // Delete the post first: if this fails, nothing else has been touched.
+  await JourneyPost.findByIdAndDelete(post._id);
 
-  if (post.image && post.image.includes("/uploads/")) {
-    try {
-      const filename = post.image.split("/uploads/").pop();
-      if (filename) {
-        const filePath = path.join(__dirname, "../uploads", filename);
-        await fs.unlink(filePath).catch(() => {});
-      }
-    } catch (e) {}
+  // Then its comments, reactions and image. The post is already gone, so a
+  // failure here is logged rather than reported as a failed deletion.
+  const cleanup = await Promise.allSettled([
+    Comment.deleteMany({ post: post._id }),
+    PostReaction.deleteMany({ post: post._id }),
+    deleteImage(post.image, post.imagePublicId),
+  ]);
+  for (const result of cleanup) {
+    if (result.status === "rejected") {
+      console.error("Cleanup after post deletion failed:", result.reason);
+    }
   }
-
-  await JourneyPost.findByIdAndDelete(req.params.id);
 
   return res
     .status(200)
@@ -448,10 +411,7 @@ const toggleReaction = asyncHandler(async (req, res) => {
 const createComment = asyncHandler(async (req, res) => {
   const user = req.user.id;
   const post = req.params.id;
-  const content = req.body.content;
-  if (!content || !content.trim()) {
-   throw new AppError("comment is not proper", 400); 
-}
+  const content = cleanText(req.body?.content, "Comment", LIMITS.comment, "comment is not proper");
   const existingPost = await JourneyPost.findById(post);
 
 if (!existingPost) {
@@ -462,6 +422,7 @@ if (!existingPost) {
   post,
   content,
 });
+  await comment.populate("user", "fullName");
  return res.status(201).json(
   new ApiResponse(
     201,
@@ -491,7 +452,6 @@ return res.status(200).json(
 const updateComment = asyncHandler(async (req, res) => {
   const commentId = req.params.commentId;
   const userId = req.user.id;
-  const content = req.body.content;
 
 
  const comment = await Comment.findById(commentId);
@@ -504,12 +464,10 @@ if (comment.user.toString() !== userId.toString()) {
   throw new AppError("You are not allowed to edit this comment", 403);
 }
 
-    if (!content || !content.trim()) {
-  throw new AppError("Comment cannot be empty", 400);
-}
-comment.content = content.trim();
+comment.content = cleanText(req.body?.content, "Comment", LIMITS.comment, "Comment cannot be empty");
 
 await comment.save();
+await comment.populate("user", "fullName");
 return res.status(200).json(
   new ApiResponse(
     200,
@@ -526,7 +484,7 @@ const deleteComment = asyncHandler(async (req, res) => {
 if (!comment) {
   throw new AppError("Comment not found", 404);
 }
-  if (comment.user.toString() !== userId.toString()) {
+  if (comment.user.toString() !== userId.toString() && req.user.role !== "admin") {
   throw new AppError(
     "You are not allowed to delete this comment",
     403

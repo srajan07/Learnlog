@@ -1,5 +1,7 @@
+const crypto = require("crypto");
+
 function generateOtp() {
-    return Math.floor(Math.random() * 900000) + 100000;
+    return crypto.randomInt(100000, 1000000);
 }
 
 module.exports = generateOtp;

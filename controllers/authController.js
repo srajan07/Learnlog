@@ -4,6 +4,56 @@ const bcrypt = require("bcrypt");
 const generateOtp = require("../utils/otpGenerator");
 const ApiResponse = require("../utils/ApiResponse");
 const AppError = require("../utils/AppError");
+const {
+  requireString,
+  cleanEmail,
+  checkNewPassword,
+  cleanOtp,
+} = require("../utils/validate");
+const { clearLoginTries } = require("../middleware/rateLimit");
+
+const MAX_OTP_ATTEMPTS = 5;
+
+// Compared when there is nothing real to check, so unknown accounts take as long.
+const DUMMY_HASH = bcrypt.hashSync("no-such-account", 10);
+
+// One answer for every OTP failure, so it does not reveal who has an account.
+const otpError = () =>
+  new AppError("Invalid or expired OTP. Please check it or request a new one.", 400);
+
+const rejectOtp = async (otp) => {
+  await bcrypt.compare(otp, DUMMY_HASH);
+  throw otpError();
+};
+
+// Forgot-password answers no faster than this, whether or not the account exists.
+const FORGOT_MIN_MS = 1500;
+const waitSince = (start) =>
+  new Promise((resolve) => setTimeout(resolve, FORGOT_MIN_MS - (performance.now() - start)));
+
+// Matches the current, unexpired OTP only.
+const activeOtp = (user) => ({
+  _id: user._id,
+  resetPasswordOtp: user.resetPasswordOtp,
+  resetPasswordOtpExpires: { $gt: new Date() },
+});
+
+// Shared by verify-otp and reset-password. An attempt is counted before the OTP
+// is compared, in one database step, so parallel requests cannot get extra tries.
+const checkOtp = async (user, otp) => {
+  const claimed = await User.findOneAndUpdate(
+    { ...activeOtp(user), resetPasswordOtpAttempts: { $not: { $gte: MAX_OTP_ATTEMPTS } } },
+    { $inc: { resetPasswordOtpAttempts: 1 } }
+  );
+  if (!claimed) await rejectOtp(otp);
+
+  if (!(await bcrypt.compare(otp, user.resetPasswordOtp))) {
+    throw otpError();
+  }
+
+  // A correct OTP does not use up a try.
+  await User.updateOne(activeOtp(user), { $inc: { resetPasswordOtpAttempts: -1 } });
+};
 const asyncHandler = require("../utils/asyncHandler");
 const emailService = require("../services/emailServices");
 const {
@@ -30,8 +80,10 @@ const cookieOptions = {
 };
 
 const registerUser = asyncHandler(async (req, res) => {
-  const { fullName, email, password } = req.body;
-  if (!fullName || !email || !password) throw new AppError("All feilds required", 400);
+  const { fullName, email: rawEmail, password } = req.body || {};
+  if (!fullName || !rawEmail || !password) throw new AppError("All feilds required", 400);
+  const email = cleanEmail(rawEmail);
+  checkNewPassword(password);
 
   const existingUser = await User.findOne({ email }).select("+password");
   if (existingUser) throw new AppError("Email Already exists", 400);
@@ -48,14 +100,14 @@ const registerUser = asyncHandler(async (req, res) => {
 
 // Login
 const loginUser = asyncHandler(async (req, res) => {
-  const { email, password } = req.body;
-  if (!email || !password) throw new AppError("All feilds required", 400);
+  const { email: rawEmail, password } = req.body || {};
+  if (!rawEmail || !password) throw new AppError("All feilds required", 400);
+  const email = cleanEmail(rawEmail);
+  requireString(password, "Password");
 
   const existUser = await User.findOne({ email }).select("+password");
-  if (!existUser) throw new AppError("Invalid email or password", 401);
-
-  const Ismatch = await bcrypt.compare(password, existUser.password);
-  if (!Ismatch) throw new AppError("Invalid email or password", 401);
+  const Ismatch = await bcrypt.compare(password, existUser?.password || DUMMY_HASH);
+  if (!existUser || !Ismatch) throw new AppError("Invalid email or password", 401);
 
   const accessToken = generateAccessToken(existUser);
   const refreshToken = generateRefreshToken(existUser);
@@ -67,6 +119,7 @@ const loginUser = asyncHandler(async (req, res) => {
     device,
     ipAddress,
   });
+  await clearLoginTries(req);
   res.cookie("refreshToken", refreshToken, cookieOptions);
   return res.status(200).json(
     new ApiResponse(
@@ -132,6 +185,7 @@ const getProfile = asyncHandler(async (req, res) => {
         name: user.name || user.fullName,
         email: user.email,
         role: user.role,
+        createdAt: user.createdAt,
       },
       "Profile fetched successfully"
     )
@@ -146,21 +200,38 @@ const logout = asyncHandler(async (req, res) => {
 });
 
 const forgotPassword = asyncHandler(async (req, res) => {
-  const { email } = req.body || {};
-  if (!email) throw new AppError("Enter the email first", 400);
+  const { email: rawEmail } = req.body || {};
+  if (!rawEmail) throw new AppError("Enter the email first", 400);
+  const email = cleanEmail(rawEmail);
+
+  const start = performance.now();
+  const sent = () =>
+    res
+      .status(200)
+      .json(new ApiResponse(200, null, "If an account exists for this email, we've sent an OTP."));
 
   const emailverify = await User.findOne({ email });
-  if (!emailverify) throw new AppError("User not exits", 404);
+  if (!emailverify) {
+    await waitSince(start);
+    return sent();
+  }
 
   const otp = generateOtp();
   const hashedOtp = await bcrypt.hash(String(otp), 10);
   emailverify.resetPasswordOtp = hashedOtp;
+  emailverify.resetPasswordOtpAttempts = 0;
   emailverify.resetPasswordOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
 
   await emailverify.save();
-  await emailService(email, String(otp));
 
-  return res.status(200).json(new ApiResponse(200, null, "OTP sent successfully"));
+  // Not awaited: success, failure or a slow provider must all look the same to
+  // the visitor. Failures are recorded in the server log only.
+  emailService(email, String(otp)).catch((error) => {
+    console.error("OTP email failed:", error.message);
+  });
+
+  await waitSince(start);
+  return sent();
 });
 
 // Read-only check: confirms the OTP is currently valid WITHOUT consuming it.
@@ -168,80 +239,59 @@ const forgotPassword = asyncHandler(async (req, res) => {
 // has actually happened. This lets the UI show "OTP verified ✅" and move
 // the user to the "set new password" screen without burning the OTP early.
 const verifyOtp = asyncHandler(async (req, res) => {
-  const { email, otp } = req.body || {};
+  const { email: rawEmail, otp: rawOtp } = req.body || {};
 
-  if (!email || !otp) {
+  if (!rawEmail || !rawOtp) {
     throw new AppError("Email and OTP are required", 400);
   }
+  const email = cleanEmail(rawEmail);
+  const otp = cleanOtp(rawOtp);
 
   const user = await User.findOne({ email }).select(
     "+resetPasswordOtp +resetPasswordOtpExpires"
   );
 
-  if (!user) {
-    throw new AppError("User not found", 404);
+  const expires = user?.resetPasswordOtpExpires;
+  if (!user?.resetPasswordOtp || !expires || Date.now() > expires.getTime()) {
+    await rejectOtp(otp);
   }
 
-  if (!user.resetPasswordOtp || !user.resetPasswordOtpExpires) {
-    throw new AppError("No active OTP request. Please request a new OTP.", 400);
-  }
-
-  if (Date.now() > user.resetPasswordOtpExpires.getTime()) {
-    throw new AppError("OTP has expired. Please request a new one.", 400);
-  }
-
-  const otpMatch = await bcrypt.compare(String(otp).trim(), user.resetPasswordOtp);
-
-  if (!otpMatch) {
-    throw new AppError("Invalid OTP", 400);
-  }
+  await checkOtp(user, otp);
 
   // Do NOT clear resetPasswordOtp here — resetPassword still needs it.
   return res.status(200).json(new ApiResponse(200, null, "OTP verified successfully"));
 });
 
 const resetPassword = asyncHandler(async (req, res) => {
-  const { email, otp, newPassword } = req.body || {};
+  const { email: rawEmail, otp: rawOtp, newPassword } = req.body || {};
 
-  if (!email || !otp || !newPassword) {
+  if (!rawEmail || !rawOtp || !newPassword) {
     throw new AppError("Email, OTP and new password are required", 400);
   }
 
-  if (newPassword.length < 6) {
-    throw new AppError("Password must be at least 6 characters", 400);
-  }
+  const email = cleanEmail(rawEmail);
+  const otp = cleanOtp(rawOtp);
+  checkNewPassword(newPassword);
 
   const user = await User.findOne({ email }).select(
     "+password +resetPasswordOtp +resetPasswordOtpExpires"
   );
 
-  if (!user) {
-    throw new AppError("User not found", 404);
+  const expires = user?.resetPasswordOtpExpires;
+  if (!user?.resetPasswordOtp || !expires || Date.now() > expires.getTime()) {
+    await rejectOtp(otp);
   }
 
-  if (!user.resetPasswordOtp || !user.resetPasswordOtpExpires) {
-    throw new AppError("No active OTP request. Please request a new OTP.", 400);
-  }
-
-  if (Date.now() > user.resetPasswordOtpExpires.getTime()) {
-    throw new AppError("OTP has expired. Please request a new one.", 400);
-  }
-
-  const otpMatch = await bcrypt.compare(String(otp).trim(), user.resetPasswordOtp);
-
-  if (!otpMatch) {
-    throw new AppError("Invalid OTP", 400);
-  }
+  await checkOtp(user, otp);
 
   const hashedPassword = await bcrypt.hash(newPassword, 10);
-  user.password = hashedPassword;
-
-  // Invalidate the OTP after successful reset — this is the ONLY place
-  // it gets cleared now.
-  user.resetPasswordOtp = undefined;
-  user.resetPasswordOtpExpires = undefined;
-
-  await user.save();
+  // Change the password and remove the OTP in one step, so it works only once.
+  const result = await User.updateOne(activeOtp(user), {
+    $set: { password: hashedPassword },
+    $unset: { resetPasswordOtp: 1, resetPasswordOtpExpires: 1, resetPasswordOtpAttempts: 1 },
+  });
+  if (!result.modifiedCount) throw otpError();
+  await clearLoginTries(req);
 
   // Log out all existing sessions.
   await revokeAllSessions(user._id);
